@@ -18,7 +18,7 @@ ACTION=="add|change", ENV{SUBSYSTEM}=="block", ENV{ID_VDEV}=="?*", ENV{ID_VDEV_P
 ENV{DISK_HANDLED_BY_CUSTOM_ALIASES}!="1", GOTO="68-0-custom-aliases-end"
 KERNEL=="?*", ENV{SUBSYSTEM}=="block", ENV{DEVTYPE}=="disk", ENV{ID_VDEV}=="?*", ENV{ID_PATH}=="?*", RUN+="/opt/45drives/ubm/patch_vdev_id_conf $env{ID_VDEV} $env{ID_PATH}", GOTO="68-0-custom-aliases-end"
 # bit of a hack but if ID_PATH is missing, fallback to patching to '/dev/disk/by-path/../../nvme0n1', etc
-KERNEL=="?*", ENV{SUBSYSTEM}=="block", ENV{DEVTYPE}=="disk", ENV{ID_VDEV}=="?*", RUN+="/opt/45drives/ubm/patch_vdev_id_conf $env{ID_VDEV} ../../%k", GOTO="68-0-custom-aliases-end"
+KERNEL=="?*", ENV{SUBSYSTEM}=="block", ENV{DEVTYPE}=="disk", ENV{ID_VDEV}=="?*", RUN+="/opt/45drives/ubm/patch_vdev_id_conf $env{ID_VDEV} /dev/disk/by-path/$env{ID_PATH}", GOTO="68-0-custom-aliases-end"
 LABEL="68-0-custom-aliases-end"
 
 # let 68-vdev.rules handle the rest
