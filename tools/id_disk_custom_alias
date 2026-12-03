@@ -20,7 +20,15 @@ from typing import (
     Union,
     Literal,
 )
-from functools import cached_property, cache
+try:
+    from functools import cache
+except ImportError:
+    def cache(func):
+        return func
+try:
+    from functools import cached_property
+except ImportError:
+    cached_property = property
 
 import pyudev
 
