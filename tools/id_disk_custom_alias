@@ -132,7 +132,7 @@ class PCIeSlotBase:
     def _slot_name_addr_map() -> Dict[Literal["pcie", "mcio", "m2"], Dict[int, str]]:
         slot_info_blocks = (
             subprocess.check_output(
-                r"dmidecode -t slot -q",
+                r"PATH=/usr/bin:/usr/sbin:$PATH dmidecode -t slot -q",
                 shell=True,
                 executable="/bin/bash",
                 encoding="utf-8",
