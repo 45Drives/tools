@@ -262,6 +262,19 @@ class PCIeSlotBase:
         logger.info("no match")
         return False
 
+    def matches_pcieport_address(self, pcieport_address: PCIeAddress) -> bool:
+        if self.address is None:
+            return False
+        try:
+            slot_address = PCIeAddress.from_udev(self.pcieport)
+        except (ValueError, RuntimeError, pyudev.DeviceNotFoundAtPathError):
+            return False
+        return (
+            slot_address._replace(function=0) == pcieport_address._replace(function=0)
+            and pcieport_address.function - slot_address.function
+            == self.bifurcation_offset
+        )
+
     @classmethod
     def all_slots(cls) -> List["PCIeSlotBase"]:
         return [
@@ -330,6 +343,59 @@ class DummySlot(PCIeSlotBase):
         return self._address
 
 
+E16_PCIE_0_2_4_6 = {
+    "1-1": PCIeSlot(0, bifurcation_offset=1),  # "0000:40:01.2": "1-1",
+    "1-2": PCIeSlot(0, bifurcation_offset=0),  # "0000:40:01.1": "1-2",
+    "1-3": PCIeSlot(0, bifurcation_offset=3),  # "0000:40:01.4": "1-3",
+    "1-4": PCIeSlot(0, bifurcation_offset=2),  # "0000:40:01.3": "1-4",
+    "2-1": PCIeSlot(2, bifurcation_offset=1),  # "0000:00:01.2": "2-1",
+    "2-2": PCIeSlot(2, bifurcation_offset=3),  # "0000:00:01.4": "2-2",
+    "2-3": PCIeSlot(2, bifurcation_offset=0),  # "0000:00:01.1": "2-3",
+    "2-4": PCIeSlot(2, bifurcation_offset=2),  # "0000:00:01.3": "2-4",
+    "3-1": PCIeSlot(4, bifurcation_offset=1),  # "0000:c0:01.2": "3-1",
+    "3-2": PCIeSlot(4, bifurcation_offset=0),  # "0000:c0:01.1": "3-2",
+    "3-3": PCIeSlot(4, bifurcation_offset=3),  # "0000:c0:01.4": "3-3",
+    "3-4": PCIeSlot(4, bifurcation_offset=2),  # "0000:c0:01.3": "3-4",
+    "4-1": PCIeSlot(6, bifurcation_offset=1),  # "0000:80:01.2": "4-1",
+    "4-2": PCIeSlot(6, bifurcation_offset=0),  # "0000:80:01.1": "4-2",
+    "4-3": PCIeSlot(6, bifurcation_offset=3),  # "0000:80:01.4": "4-3",
+    "4-4": PCIeSlot(6, bifurcation_offset=2),  # "0000:80:01.3": "4-4",
+}
+
+# Alternate E16 TURIND8X-2T/500W build with the backplane cabled to PCIE3/4/5/6.
+# Rows follow slot order. Row 1 bay order comes from a field dalias config; row 3 bay
+# order is assumed to match rows 2 and 4.
+E16_PCIE_3_4_5_6 = {
+    "1-1": PCIeSlot(3, bifurcation_offset=2),  # "0000:80:03.3": "1-1",
+    "1-2": PCIeSlot(3, bifurcation_offset=3),  # "0000:80:03.4": "1-2",
+    "1-3": PCIeSlot(3, bifurcation_offset=0),  # "0000:80:03.1": "1-3",
+    "1-4": PCIeSlot(3, bifurcation_offset=1),  # "0000:80:03.2": "1-4",
+    "2-1": PCIeSlot(4, bifurcation_offset=1),  # "0000:c0:01.2": "2-1",
+    "2-2": PCIeSlot(4, bifurcation_offset=0),  # "0000:c0:01.1": "2-2",
+    "2-3": PCIeSlot(4, bifurcation_offset=3),  # "0000:c0:01.4": "2-3",
+    "2-4": PCIeSlot(4, bifurcation_offset=2),  # "0000:c0:01.3": "2-4",
+    "3-1": PCIeSlot(5, bifurcation_offset=1),  # "0000:c0:03.2": "3-1",
+    "3-2": PCIeSlot(5, bifurcation_offset=0),  # "0000:c0:03.1": "3-2",
+    "3-3": PCIeSlot(5, bifurcation_offset=3),  # "0000:c0:03.4": "3-3",
+    "3-4": PCIeSlot(5, bifurcation_offset=2),  # "0000:c0:03.3": "3-4",
+    "4-1": PCIeSlot(6, bifurcation_offset=1),  # "0000:80:01.2": "4-1",
+    "4-2": PCIeSlot(6, bifurcation_offset=0),  # "0000:80:01.1": "4-2",
+    "4-3": PCIeSlot(6, bifurcation_offset=3),  # "0000:80:01.4": "4-3",
+    "4-4": PCIeSlot(6, bifurcation_offset=2),  # "0000:80:01.3": "4-4",
+}
+
+
+def get_nvme_pcieport_addresses() -> List[PCIeAddress]:
+    addresses = []
+    for controller in CTX.list_devices(subsystem="nvme"):
+        pcieport = next(
+            (a for a in controller.ancestors if a.driver == "pcieport"), None
+        )
+        if pcieport is not None:
+            addresses.append(PCIeAddress.from_udev(pcieport))
+    return addresses
+
+
 class AliasManager:
     # This is a lookup table for custom alias servers. It maps the chassis size and motherboard product name to a mapping of PCIe port sys_name to the desired alias.
     # The PCIe port sys_name is the address of the pcieport device in the sysfs tree, which can be found by traversing the ancestors of a device by
@@ -344,7 +410,7 @@ class AliasManager:
     #       Record<
     #           Alias,
     #           PCIeSlotBase,
-    #       >
+    #       > | List<Record<Alias, PCIeSlotBase>>  (alternate cabling layouts, see _select_layout)
     #   >
     LUT_CHASSISSIZE_MOBO_TO_ALIASES: ClassVar = {
         "VM2": {
@@ -361,27 +427,8 @@ class AliasManager:
             },
         },
         "E16": {
-            **{
-                mobo: {
-                    "1-1": PCIeSlot(0, bifurcation_offset=1),  # "0000:40:01.2": "1-1",
-                    "1-2": PCIeSlot(0, bifurcation_offset=0),  # "0000:40:01.1": "1-2",
-                    "1-3": PCIeSlot(0, bifurcation_offset=3),  # "0000:40:01.4": "1-3",
-                    "1-4": PCIeSlot(0, bifurcation_offset=2),  # "0000:40:01.3": "1-4",
-                    "2-1": PCIeSlot(2, bifurcation_offset=1),  # "0000:00:01.2": "2-1",
-                    "2-2": PCIeSlot(2, bifurcation_offset=3),  # "0000:00:01.4": "2-2",
-                    "2-3": PCIeSlot(2, bifurcation_offset=0),  # "0000:00:01.1": "2-3",
-                    "2-4": PCIeSlot(2, bifurcation_offset=2),  # "0000:00:01.3": "2-4",
-                    "3-1": PCIeSlot(4, bifurcation_offset=1),  # "0000:c0:01.2": "3-1",
-                    "3-2": PCIeSlot(4, bifurcation_offset=0),  # "0000:c0:01.1": "3-2",
-                    "3-3": PCIeSlot(4, bifurcation_offset=3),  # "0000:c0:01.4": "3-3",
-                    "3-4": PCIeSlot(4, bifurcation_offset=2),  # "0000:c0:01.3": "3-4",
-                    "4-1": PCIeSlot(6, bifurcation_offset=1),  # "0000:80:01.2": "4-1",
-                    "4-2": PCIeSlot(6, bifurcation_offset=0),  # "0000:80:01.1": "4-2",
-                    "4-3": PCIeSlot(6, bifurcation_offset=3),  # "0000:80:01.4": "4-3",
-                    "4-4": PCIeSlot(6, bifurcation_offset=2),  # "0000:80:01.3": "4-4",
-                }
-                for mobo in ("GENOAD8X-2T/BCM", "TURIND8X-2T/500W")
-            }
+            "GENOAD8X-2T/BCM": E16_PCIE_0_2_4_6,
+            "TURIND8X-2T/500W": [E16_PCIE_0_2_4_6, E16_PCIE_3_4_5_6],
         },
         **{
             chassis_size: {
@@ -421,7 +468,10 @@ class AliasManager:
             # custom aliasing is applicable
             lut_mobo_to_aliases = cls.LUT_CHASSISSIZE_MOBO_TO_ALIASES[chassis_size]
             if mobo in lut_mobo_to_aliases:
-                return lut_mobo_to_aliases[mobo]
+                lut = lut_mobo_to_aliases[mobo]
+                if isinstance(lut, list):
+                    return cls._select_layout(lut)
+                return lut
             else:
                 raise NotImplementedError(
                     f"Motherboard unsupported for aliasing {chassis_size}: {mobo}"
@@ -430,6 +480,24 @@ class AliasManager:
             raise NotImplementedError(
                 f"Chassis size not applicable for custom aliasing: {chassis_size}"
             )
+
+    @staticmethod
+    def _select_layout(
+        layouts: List[Dict[str, PCIeSlotBase]],
+    ) -> Dict[str, PCIeSlotBase]:
+        # Some boards are cabled to different slots depending on the build. Pick the
+        # layout that covers the most NVMe controllers present; ties keep the first.
+        nvme_ports = get_nvme_pcieport_addresses()
+        scores = [
+            sum(
+                any(slot.matches_pcieport_address(port) for slot in layout.values())
+                for port in nvme_ports
+            )
+            for layout in layouts
+        ]
+        best = scores.index(max(scores))
+        logger.info(f"layout scores {scores}, selected layout {best}")
+        return layouts[best]
 
     def alias(self, device: Union[str, pyudev.Device], ensure_exclusive: bool = False):
         device = to_udev(device)
@@ -472,7 +540,12 @@ class AliasManager:
             "matched_lut": {k: str(v) for k, v in self.pcieport_alias_lut.items()},
             "all_luts": {
                 k1: {
-                    k2: {k3: str(v3) for k3, v3 in v2.items()} for k2, v2 in v1.items()
+                    k2: (
+                        [{k3: str(v3) for k3, v3 in lut.items()} for lut in v2]
+                        if isinstance(v2, list)
+                        else {k3: str(v3) for k3, v3 in v2.items()}
+                    )
+                    for k2, v2 in v1.items()
                 }
                 for k1, v1 in self.LUT_CHASSISSIZE_MOBO_TO_ALIASES.items()
             },
