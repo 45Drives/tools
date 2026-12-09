@@ -619,7 +619,8 @@ def getStorcliInfo(hba_card):
 		"9600-16i":"/opt/45drives/tools/storcli2",
 		"9660-16i":"/opt/45drives/tools/storcli2",
 		"9361-16i":"/opt/45drives/tools/storcli64",
-		"9361-24i":"/opt/45drives/tools/storcli64"
+		"9361-24i":"/opt/45drives/tools/storcli64",
+		"9560-16i":"/opt/45drives/tools/storcli64"
 	}
 
 	jq_version = {
@@ -631,7 +632,8 @@ def getStorcliInfo(hba_card):
 		"9600-16i": "jq '.Controllers[0].\"Response Data\".\"Version\"'",
 		"9660-16i": "jq '.Controllers[0].\"Response Data\".\"Version\"'",
 		"9361-16i": "jq '.Controllers[0].\"Response Data\".\"Version\"'",
-		"9361-24i": "jq '.Controllers[0].\"Response Data\".\"Version\"'"
+		"9361-24i": "jq '.Controllers[0].\"Response Data\".\"Version\"'",
+		"9560-16i": "jq '.Controllers[0].\"Response Data\".\"Version\"'"
 	}
 
 	jq_bus_address = {
@@ -643,7 +645,8 @@ def getStorcliInfo(hba_card):
 		"9600-16i": "jq '.Controllers[0].\"Response Data\".\"HostInterface\"'",
 		"9660-16i": "jq '.Controllers[0].\"Response Data\".\"HostInterface\"'",
 		"9361-16i": "jq '.Controllers[0].\"Response Data\".\"Basics\"'",
-		"9361-24i": "jq '.Controllers[0].\"Response Data\".\"Basics\"'"
+		"9361-24i": "jq '.Controllers[0].\"Response Data\".\"Basics\"'",
+		"9560-16i": "jq '.Controllers[0].\"Response Data\".\"Basics\"'"
 	}
 	# if hba_card["Model"] not in storcli_path.keys() or hba_card["Model"] not in storcli_path.keys():
 	# 	print("Unable to proceed with unknown HBA card. {mod}".format(mod=hba_card["Model"]))
@@ -769,7 +772,8 @@ def hba_lspci(server):
 		"9600-16i":16,
 		"9660-16i":16,
 		"9361-16i":16,
-		"9361-24i":24
+		"9361-24i":24,
+		"9560-16i":16
 	}
 
 	lspci_output = []
@@ -789,7 +793,8 @@ def hba_lspci(server):
 		"9600-16i":"mpi3mr",
 		"9660-16i":"mpi3mr",
 		"9361-16i":"megaraid_sas",
-		"9361-24i":"megaraid_sas"
+		"9361-24i":"megaraid_sas",
+		"9560-16i":"megaraid_sas"
 	}
 
 	hba_adapters = {
@@ -801,7 +806,8 @@ def hba_lspci(server):
 		"9600-16i":"Fusion-MPT 24GSAS/PCIe SAS40xx",
 		"9660-16i":"Fusion-MPT 24GSAS/PCIe SAS40xx",
 		"9361-16i":"MegaRAID SAS-3 3316",
-		"9361-24i":"MegaRAID SAS-3 3316"
+		"9361-24i":"MegaRAID SAS-3 3316",
+		"9560-16i":"MegaRAID 12GSAS/PCIe Secure SAS39xx"
 	}
 
 	hybrid_flag = False
@@ -820,18 +826,18 @@ def hba_lspci(server):
 	}
 
 	hwraid_models = [
-		"9660-16i", "9361-16i", "9361-24i"
+		"9660-16i", "9361-16i", "9361-24i", "9560-16i"
 	]
 
 	if server["Motherboard"]["Product Name"] in ["MS73-HB0-000", "MS73-HB2-000"]:
 		rx_pci=re.compile(
 		r"^((?:[0-9A-Fa-f]{4}:)?[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-9A-Fa-f]).*\n"
 		r"\tSubsystem: .*?(9600-16i|9600-24i|SAS9305-16i|SAS9305-24i|"
-		r"HBA 9405W-16i|9361-16i|HBA 9400-16i|9361-24i|9660-16i).*",
+		r"HBA 9405W-16i|9361-16i|HBA 9400-16i|9361-24i|9660-16i|9560-16i).*",
 		re.MULTILINE
 		)
 	else:
-		rx_pci=re.compile(r"^(\w\w:\w\w\.\w).*\n.*(?:(?:(?:^\t).*\n)+^.*)?(9600-16i|9600-24i|SAS9305-16i|SAS9305-24i|HBA 9405W-16i|9361-16i|HBA 9400-16i|9361-24i|9660-16i).*\n",re.MULTILINE)
+		rx_pci=re.compile(r"^(\w\w:\w\w\.\w).*\n.*(?:(?:(?:^\t).*\n)+^.*)?(9600-16i|9600-24i|SAS9305-16i|SAS9305-24i|HBA 9405W-16i|9361-16i|HBA 9400-16i|9361-24i|9660-16i|9560-16i).*\n",re.MULTILINE)
 	
 	ctl = 0
 	for match in rx_pci.finditer(lspci_result):
