@@ -100,7 +100,7 @@ class AliasManager:
                     "0000:80:01.1": "N-4",
                 }
             }
-            for chassis_size in ("XL60_UBM", "S45_UBM", "Q30_UBM", "AV15_UBM")
+            for chassis_size in ("SR_XL60", "SR_S45", "SR_Q30", "SR_AV15")
         },
     }
 
