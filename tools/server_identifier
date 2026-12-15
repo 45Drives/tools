@@ -305,9 +305,9 @@ g_product_lut = {
 	"Storinator-S45-Turbo":				[g_mobo_to_version_lut["Turbo"]  ,0,3,"S45" ,"STORINATOR"],
 	"Storinator-S45-Turbo-G":			[g_mobo_to_version_lut["Turbo-G"]  ,0,3,"S45" ,"STORINATOR"],
 
-	"Storinator-SR_S45-Base":			[g_mobo_to_version_lut["Base"]    ,0,3,"SR_S45","STORINATORUBM"],
-    "Storinator-SR_S45-Enhanced":		[g_mobo_to_version_lut["Enhanced"],0,3,"SR_S45","STORINATORUBM"],
-    "Storinator-SR_S45-Turbo":			[g_mobo_to_version_lut["Turbo"]   ,0,3,"SR_S45","STORINATORUBM"],
+	"Storinator-SR_S45-Base":			[g_mobo_to_version_lut["Base"]    ,2,0,"SR_S45","STORINATORUBM"],
+    "Storinator-SR_S45-Enhanced":		[g_mobo_to_version_lut["Enhanced"],2,0,"SR_S45","STORINATORUBM"],
+    "Storinator-SR_S45-Turbo":			[g_mobo_to_version_lut["Turbo"]   ,2,0,"SR_S45","STORINATORUBM"],
 
 	"Storinator-XL60-Enhanced":			[g_mobo_to_version_lut["Enhanced"]  ,0,4,"XL60","STORINATOR"],
 	"Storinator-XL60-Enhanced-S":		[g_mobo_to_version_lut["Enhanced-S"]  ,0,4,"XL60","STORINATOR"],
@@ -315,9 +315,9 @@ g_product_lut = {
 	"Storinator-XL60-Turbo":			[g_mobo_to_version_lut["Turbo"]  ,0,4,"XL60","STORINATOR"],
 	"Storinator-XL60-Turbo-G":			[g_mobo_to_version_lut["Turbo-G"]  ,0,4,"XL60","STORINATOR"],
  
-    "Storinator-SR_XL60-Base":			[g_mobo_to_version_lut["Base"],0,4,"SR_XL60","STORINATORUBM"],
-    "Storinator-SR_XL60-Enhanced":		[g_mobo_to_version_lut["Enhanced"],0,4,"SR_XL60","STORINATORUBM"],
-    "Storinator-SR_XL60-Turbo":			[g_mobo_to_version_lut["Turbo"]   ,0,4,"SR_XL60","STORINATORUBM"],
+    "Storinator-SR_XL60-Base":			[g_mobo_to_version_lut["Base"],2,1,"SR_XL60","STORINATORUBM"],
+    "Storinator-SR_XL60-Enhanced":		[g_mobo_to_version_lut["Enhanced"],2,1,"SR_XL60","STORINATORUBM"],
+    "Storinator-SR_XL60-Turbo":			[g_mobo_to_version_lut["Turbo"]   ,2,1,"SR_XL60","STORINATORUBM"],
 
 	"Stornado-AV15-Enhanced":			[g_mobo_to_version_lut["Enhanced"]  ,0,2,"AV15","STORNADO"],
 	"Stornado-AV15-Enhanced-S":			[g_mobo_to_version_lut["Enhanced-S"]  ,0,2,"AV15","STORNADO"],
