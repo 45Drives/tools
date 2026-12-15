@@ -1,3 +1,9 @@
+45drives-tools (4.1.0-rc3focal) focal; urgency=medium
+
+  * fix HBA card counts for SR_ models
+
+ -- Joshua Boudreau <jboudreau@45drives.com>  Tue, 15 Dec 2026 11:52:01 -0400
+
 45drives-tools (4.1.0-rc2focal) focal; urgency=medium
 
   * Storinator SR support

@@ -1,5 +1,3 @@
-## 45drives-tools 4.1.0-rc2
+## 45drives-tools 4.1.0-rc3
 
-* Storinator SR support
-* Overhaul by-path aliasing in id_disk_custom_alias
-* Change _UBM suffix to SR_ prefix for SR chassis size values
+* fix HBA card counts for SR_ models
