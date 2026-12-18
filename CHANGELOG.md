@@ -1,3 +1,3 @@
-## 45drives-tools 4.1.0-rc3
+## 45drives-tools 4.1.0-1
 
-* fix HBA card counts for SR_ models
+* Add hardcoded PCIe slot address fallbacks for GENOA boards etc

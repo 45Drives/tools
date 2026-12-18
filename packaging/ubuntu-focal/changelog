@@ -1,3 +1,9 @@
+45drives-tools (4.1.0-1focal) focal; urgency=medium
+
+  * Add hardcoded PCIe slot address fallbacks for GENOA boards etc
+
+ -- Joshua Boudreau <jboudreau@45drives.com>  Fri, 18 Dec 2026 14:18:59 -0400
+
 45drives-tools (4.1.0-rc3focal) focal; urgency=medium
 
   * fix HBA card counts for SR_ models
