@@ -20,11 +20,15 @@ from typing import (
     Union,
     Literal,
 )
+
 try:
     from functools import cache
 except ImportError:
+
     def cache(func):
         return func
+
+
 try:
     from functools import cached_property
 except ImportError:
@@ -38,6 +42,8 @@ logger_ctx = {
     "device": "UNKNOWN",
 }
 logger = logging.LoggerAdapter(logger, logger_ctx)
+
+
 Result = TypeVar("Result")
 
 
@@ -74,10 +80,18 @@ def get_chassis_size_and_mobo() -> Tuple[str, str]:
         subprocess.TimeoutExpired,
         UnicodeError,  # output decoding failure
         ValueError,  # expected FRU fields missing
-    ):
+    ) as e:
+        logger.warning(f"Error while checking IPMI FRU: {e}")
         with open("/etc/45drives/server_info/server_info.json", "r") as f:
             server_info = json.load(f)
         return server_info["Chassis Size"], server_info["Motherboard"]["Product Name"]
+
+
+@cache
+def get_cpu_family() -> int:
+    lscpu = subprocess.check_output(["lscpu"], encoding="utf-8", timeout=10.0)
+    family = extract_value(r"^\s*CPU family:\s*(.*)$", lscpu)
+    return int(family)
 
 
 CTX = pyudev.Context()
@@ -127,9 +141,42 @@ class PCIeAddress(NamedTuple):
 
 
 class PCIeSlotBase:
+    FALLBACK_SLOT_PCIEPORT_ADDRESSES: ClassVar[
+        Dict[Tuple[str, int], Dict[Tuple[Literal["pcie", "mcio", "m2"], int], str]]
+    ] = {
+        **{
+            (mobo, 25): {  # 25 = EPYC 9004 cpu family
+                ("pcie", 0): "0000:40:01.1",
+                ("pcie", 2): "0000:00:01.1",
+                ("pcie", 4): "0000:c0:01.1",
+                ("pcie", 6): "0000:80:01.1",
+            }
+            for mobo in ("GENOAD8X-2T/BCM", "TURIND8X-2T/500W")
+        },
+        **{
+            (mobo, 26): {  # 26 = EPYC 9005 cpu family
+                ("pcie", 0): "0000:20:01.1",
+                ("pcie", 1): "0000:40:01.1",
+                ("pcie", 2): "0000:00:01.1",
+                ("pcie", 3): "0000:80:01.1",
+                ("pcie", 4): "0000:e0:01.1",
+                ("pcie", 5): "0000:a0:01.1",
+                ("pcie", 6): "0000:c0:01.1",
+                ("pcie", 7): "0000:60:01.1",
+            }
+            for mobo in ("GENOAD8X-2T/BCM", "TURIND8X-2T/500W")
+        },
+        ("ME03-CE0-000", 25): {  # 25 = EPYC 9004 cpu family
+            ("mcio", 0): "0000:40:03.1",
+            ("mcio", 1): "0000:40:03.2",
+        },
+    }
+
     @staticmethod
     @cache
-    def _slot_name_addr_map() -> Dict[Literal["pcie", "mcio", "m2"], Dict[int, str]]:
+    def _slot_name_addr_map() -> Dict[
+        Literal["pcie", "mcio", "m2", "literal"], Dict[int, str]
+    ]:
         slot_info_blocks = (
             subprocess.check_output(
                 r"PATH=/usr/bin:/usr/sbin:$PATH dmidecode -t slot -q",
@@ -143,6 +190,7 @@ class PCIeSlotBase:
         pcie_slot_addrs: Dict[int, str] = {}
         mcio_addrs: Dict[int, str] = {}
         m2_addrs: Dict[int, str] = {}
+        literal_slot_addrs: Dict[str, str] = {}
         for block in slot_info_blocks:
             designation = extract_value(r"Designation: (.*)$", block)
             if designation is None:
@@ -150,11 +198,7 @@ class PCIeSlotBase:
             addr = extract_value(r"Bus Address: (.*)$", block)
             if addr is None:
                 continue
-            # if not addr.startswith("0000:") and not addr.startswith("0001:"):
-            #     addr = "0000:" + addr
-            # addr = find_pcieport_address(addr)
-            # if addr is None:
-            # continue
+            literal_slot_addrs[designation] = addr
             for d in designation.split("/"):
                 pcie_num = extract_value(r"PCIE_?(\d+)$", d, type=int)
                 if pcie_num is not None:
@@ -174,27 +218,31 @@ class PCIeSlotBase:
             "pcie": pcie_slot_addrs,
             "mcio": mcio_addrs,
             "m2": m2_addrs,
+            "literal": literal_slot_addrs,
         }
 
     def __init__(
         self,
-        slot_type: Literal["pcie", "mcio", "m2"],
-        slot_num: int,
+        mobo: str,
+        slot_type: Literal["pcie", "mcio", "m2", "literal"],
+        slot_num: Union[int, str],
         bifurcation_offset: int = 0,
     ):
+        self.mobo = mobo
         self.name = f"{slot_type.upper()}_{slot_num}.{bifurcation_offset}"
         self.slot_type = slot_type
         self.slot_num = slot_num
         self.bifurcation_offset = int(bifurcation_offset)
         self.logger = logging.LoggerAdapter(
-            logger.logger.getChild(str(self)), logger_ctx
+            logger.logger.getChild(f"{self.__class__.__name__}({self.name})"),
+            logger_ctx,
         )
 
     def __str__(self):
         return f"{self.__class__.__name__}({self.name}, {self.address}, offset={self.bifurcation_offset})"
 
     @cached_property
-    def address(self) -> str:
+    def address(self) -> Optional[str]:
         address = self._slot_name_addr_map()[self.slot_type].get(self.slot_num)
         if address is None:
             self.logger.warning("no address found for slot")
@@ -202,30 +250,47 @@ class PCIeSlotBase:
 
     @cached_property
     def pcieport(self) -> pyudev.Device:
-        if self.address is None:
-            raise ValueError(f"{self}: no address found")
-        device = pyudev.Devices.from_sys_path(
-            CTX, f"/sys/bus/pci/devices/{self.address}"
-        )
-        if device.driver == "pcieport":
-            self.logger.debug("slot is pcieport")
-            pcieport = device
-        else:
+        if self.address is not None:
+            # raise ValueError(f"{self}: no address found")
+            device = pyudev.Devices.from_sys_path(
+                CTX, f"/sys/bus/pci/devices/{self.address}"
+            )
+            if device.driver == "pcieport":
+                self.logger.debug("slot is pcieport")
+                return device
             try:
                 pcieport = next(
                     ancestor
                     for ancestor in device.ancestors
                     if ancestor.driver == "pcieport"
                 )
+                self.logger.debug(f"slot pcieport is {pcieport}")
+                return pcieport
             except StopIteration:
-                raise RuntimeError(f"{self}: could not find pcieport ancestor")
-        self.logger.debug(f"pcieport is {pcieport}")
+                self.logger.warning("slot has no pcieport ancestors")
+        self.logger.warning(
+            f"using hardcoded fallback addresses. DMI slot address was {self.address}"
+        )
+        cpu_family = get_cpu_family()
+        self.logger.info(f"CPU family: {cpu_family}")
+        fallback_addrs = self.FALLBACK_SLOT_PCIEPORT_ADDRESSES.get(
+            (self.mobo, cpu_family)
+        )
+        if fallback_addrs is None:
+            raise RuntimeError(
+                f"{self.mobo} with CPU family {cpu_family} has no fallback pcieport addresses!"
+            )
+        addr = fallback_addrs.get((self.slot_type, self.slot_num))
+        if addr is None:
+            raise RuntimeError(
+                f"{self.mobo} slot {self.slot_type}{self.slot_num} has no fallback address!"
+            )
+        pcieport = pyudev.Devices.from_sys_path(CTX, f"/sys/bus/pci/devices/{addr}")
+        self.logger.debug(f"slot pcieport is {pcieport}")
         return pcieport
 
     def is_match(self, device: Union[str, pyudev.Device]) -> bool:
         device = to_udev(device)
-        if self.address is None:
-            return False
         logger = logging.LoggerAdapter(
             self.logger.logger.getChild(f"is_match({device})"), logger_ctx
         )
@@ -286,8 +351,9 @@ class PCIeSlotBase:
 
 
 class PCIeSlot(PCIeSlotBase):
-    def __init__(self, slot_number: int, bifurcation_offset: int = 0):
+    def __init__(self, mobo: str, slot_number: int, bifurcation_offset: int = 0):
         super().__init__(
+            mobo,
             "pcie",
             slot_number,
             bifurcation_offset=bifurcation_offset,
@@ -295,8 +361,9 @@ class PCIeSlot(PCIeSlotBase):
 
 
 class MCIO(PCIeSlotBase):
-    def __init__(self, slot_number: int, bifurcation_offset: int = 0):
+    def __init__(self, mobo: str, slot_number: int, bifurcation_offset: int = 0):
         super().__init__(
+            mobo,
             "mcio",
             slot_number,
             bifurcation_offset=bifurcation_offset,
@@ -304,8 +371,9 @@ class MCIO(PCIeSlotBase):
 
 
 class M2(PCIeSlotBase):
-    def __init__(self, slot_number: int, bifurcation_offset: int = 0):
+    def __init__(self, mobo: str, slot_number: int, bifurcation_offset: int = 0):
         super().__init__(
+            mobo,
             "m2",
             slot_number,
             bifurcation_offset=bifurcation_offset,
@@ -316,13 +384,14 @@ class DummySlot(PCIeSlotBase):
     def __init__(
         self,
         address: str,
+        mobo="",
         slot_type="pcie",
         slot_number=0,
         bifurcation_offset: int = 0,
         name=None,
     ):
         self._address = address
-        super().__init__(slot_type, slot_number, bifurcation_offset)
+        super().__init__(mobo, slot_type, slot_number, bifurcation_offset)
         self.name = name if name is not None else f"DUMMY_{address}"
 
     @property
@@ -354,8 +423,8 @@ class AliasManager:
             },
             **{
                 mobo: {
-                    "1-1": MCIO(4, bifurcation_offset=0),
-                    "1-2": MCIO(2, bifurcation_offset=1),
+                    "1-1": PCIeSlotBase(mobo, "literal", "MCIO4-2"),
+                    "1-2": PCIeSlotBase(mobo, "literal", "MCIO4-1"),
                 }
                 for mobo in ("GENOAD8UD-2T/X550", "TURIND8UD-2T/X550")
             },
@@ -363,22 +432,22 @@ class AliasManager:
         "E16": {
             **{
                 mobo: {
-                    "1-1": PCIeSlot(0, bifurcation_offset=1),  # "0000:40:01.2": "1-1",
-                    "1-2": PCIeSlot(0, bifurcation_offset=0),  # "0000:40:01.1": "1-2",
-                    "1-3": PCIeSlot(0, bifurcation_offset=3),  # "0000:40:01.4": "1-3",
-                    "1-4": PCIeSlot(0, bifurcation_offset=2),  # "0000:40:01.3": "1-4",
-                    "2-1": PCIeSlot(2, bifurcation_offset=1),  # "0000:00:01.2": "2-1",
-                    "2-2": PCIeSlot(2, bifurcation_offset=3),  # "0000:00:01.4": "2-2",
-                    "2-3": PCIeSlot(2, bifurcation_offset=0),  # "0000:00:01.1": "2-3",
-                    "2-4": PCIeSlot(2, bifurcation_offset=2),  # "0000:00:01.3": "2-4",
-                    "3-1": PCIeSlot(4, bifurcation_offset=1),  # "0000:c0:01.2": "3-1",
-                    "3-2": PCIeSlot(4, bifurcation_offset=0),  # "0000:c0:01.1": "3-2",
-                    "3-3": PCIeSlot(4, bifurcation_offset=3),  # "0000:c0:01.4": "3-3",
-                    "3-4": PCIeSlot(4, bifurcation_offset=2),  # "0000:c0:01.3": "3-4",
-                    "4-1": PCIeSlot(6, bifurcation_offset=1),  # "0000:80:01.2": "4-1",
-                    "4-2": PCIeSlot(6, bifurcation_offset=0),  # "0000:80:01.1": "4-2",
-                    "4-3": PCIeSlot(6, bifurcation_offset=3),  # "0000:80:01.4": "4-3",
-                    "4-4": PCIeSlot(6, bifurcation_offset=2),  # "0000:80:01.3": "4-4",
+                    "1-1": PCIeSlot(mobo, 0, bifurcation_offset=1),
+                    "1-2": PCIeSlot(mobo, 0, bifurcation_offset=0),
+                    "1-3": PCIeSlot(mobo, 0, bifurcation_offset=3),
+                    "1-4": PCIeSlot(mobo, 0, bifurcation_offset=2),
+                    "2-1": PCIeSlot(mobo, 2, bifurcation_offset=1),
+                    "2-2": PCIeSlot(mobo, 2, bifurcation_offset=0),
+                    "2-3": PCIeSlot(mobo, 2, bifurcation_offset=3),
+                    "2-4": PCIeSlot(mobo, 2, bifurcation_offset=2),
+                    "3-1": PCIeSlot(mobo, 4, bifurcation_offset=1),
+                    "3-2": PCIeSlot(mobo, 4, bifurcation_offset=0),
+                    "3-3": PCIeSlot(mobo, 4, bifurcation_offset=3),
+                    "3-4": PCIeSlot(mobo, 4, bifurcation_offset=2),
+                    "4-1": PCIeSlot(mobo, 6, bifurcation_offset=1),
+                    "4-2": PCIeSlot(mobo, 6, bifurcation_offset=0),
+                    "4-3": PCIeSlot(mobo, 6, bifurcation_offset=3),
+                    "4-4": PCIeSlot(mobo, 6, bifurcation_offset=2),
                 }
                 for mobo in ("GENOAD8X-2T/BCM", "TURIND8X-2T/500W")
             }
@@ -386,10 +455,10 @@ class AliasManager:
         **{
             chassis_size: {
                 "TURIND8X-2T/500W": {
-                    "N-1": PCIeSlot(6, bifurcation_offset=3),  # "0000:80:01.4": "N-1",
-                    "N-2": PCIeSlot(6, bifurcation_offset=2),  # "0000:80:01.3": "N-2",
-                    "N-3": PCIeSlot(6, bifurcation_offset=1),  # "0000:80:01.2": "N-3",
-                    "N-4": PCIeSlot(6, bifurcation_offset=0),  # "0000:80:01.1": "N-4",
+                    "N-1": PCIeSlot("TURIND8X-2T/500W", 6, bifurcation_offset=3),
+                    "N-2": PCIeSlot("TURIND8X-2T/500W", 6, bifurcation_offset=2),
+                    "N-3": PCIeSlot("TURIND8X-2T/500W", 6, bifurcation_offset=1),
+                    "N-4": PCIeSlot("TURIND8X-2T/500W", 6, bifurcation_offset=0),
                 }
             }
             for chassis_size in ("SR_XL60", "SR_S45", "SR_Q30", "SR_AV15")
