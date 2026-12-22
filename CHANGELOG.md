@@ -1,3 +1,3 @@
-## 45drives-tools 4.0.55-1
+## 45drives-tools 4.1.0-1
 
-* Fixes mapping issues on BYPATH aliased servers (E16/VM2) + Fixes stale FRU ini files on non-IPMI motherboards
+* Add hardcoded PCIe slot address fallbacks for GENOA boards etc

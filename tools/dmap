@@ -373,6 +373,10 @@ def alias_by_path(chassis_size, motherboard_product_name):
 			"GENOAD8UD-2T/X550": [
 				("1-1", "pci-0000:41:00.0-nvme-1"),
 				("1-2", "pci-0000:43:00.0-nvme-1")
+			],
+			"TURIND8UD-2T/X550": [
+				("1-1", "pci-0000:41:00.0-nvme-1"),
+				("1-2", "pci-0000:43:00.0-nvme-1")
 			]
 		},
 		"E16": {
@@ -492,7 +496,11 @@ def create_vdev_id(server):
 		},
 		"STORINATORUBM":{
 			"MI4_UBM":[4],
-			"C8_UBM":[8]
+			"C8_UBM":[8],
+            "SR_AV15":[15,4],
+            "SR_Q30":[15,15,4],
+            "SR_S45":[15,15,15,4],
+            "SR_XL60":[15,15,15,15,4]
 		},
 		"HOMELAB":{
       		"HL15_BEAST":[23],

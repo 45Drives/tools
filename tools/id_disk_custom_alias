@@ -1,33 +1,405 @@
 #!/usr/bin/env python3
 
-# 2025 Josh Boudreau <jboudreau@45drives.com>
+# 2025-2026 Josh Boudreau <jboudreau@45drives.com>
 
 import json
-from typing import List, Tuple, Optional, Dict
-import pyudev
-import sys
+import logging
 import os
 import re
+import subprocess
+from argparse import ArgumentParser
+from typing import (
+    Callable,
+    ClassVar,
+    Dict,
+    List,
+    NamedTuple,
+    Optional,
+    Tuple,
+    TypeVar,
+    Union,
+    Literal,
+)
 
-context = pyudev.Context()
+try:
+    from functools import cache
+except ImportError:
+
+    def cache(func):
+        return func
+
+
+try:
+    from functools import cached_property
+except ImportError:
+    cached_property = property
+
+import pyudev
+
+logger = logging.getLogger()
+logger.setLevel(logging.DEBUG)
+logger_ctx = {
+    "device": "UNKNOWN",
+}
+logger = logging.LoggerAdapter(logger, logger_ctx)
+
+
+Result = TypeVar("Result")
+
+
+def extract_value(
+    pattern: str, text: str, type: Callable[[str], Result] = str
+) -> Optional[Result]:
+    s = re.search(pattern, text, flags=re.MULTILINE)
+    if s is None:
+        return None
+    try:
+        return type(s.group(1))
+    except IndexError:
+        return type(s.group(0))
+
 
 def set_env_var(key, value):
     print(f"{key}={value}")
 
 
-def get_chassis_size_and_mobo() -> Optional[Tuple[str, str]]:
+@cache
+def get_chassis_size_and_mobo() -> Tuple[str, str]:
     try:
+        fru = subprocess.check_output(
+            ["ipmitool", "fru", "print", "0"], encoding="utf-8", timeout=10.0
+        )
+        chassis_size = extract_value(r"^\s*Product Part Number\s*:\s*(.*)$", fru)
+        mobo = extract_value(r"^\s*Board Product\s*:\s*(.*)$", fru)
+        if chassis_size is None or mobo is None:
+            raise ValueError("Missing chassis or motherboard in FRU output")
+        return chassis_size.strip(), mobo.strip()
+    except (
+        OSError,  # missing executable, permission errors
+        subprocess.CalledProcessError,  # ipmitool returned nonzero
+        subprocess.TimeoutExpired,
+        UnicodeError,  # output decoding failure
+        ValueError,  # expected FRU fields missing
+    ) as e:
+        logger.warning(f"Error while checking IPMI FRU: {e}")
         with open("/etc/45drives/server_info/server_info.json", "r") as f:
             server_info = json.load(f)
         return server_info["Chassis Size"], server_info["Motherboard"]["Product Name"]
-    except Exception as e:
-        set_env_var("CUSTOM_ALIAS_ERR", str(e))
-        return None
 
 
-def get_alias_pcieport_parents(
-    chassis_size: str, mobo: str
-) -> Optional[List[Dict[str, str]]]:
+@cache
+def get_cpu_family() -> int:
+    lscpu = subprocess.check_output(["lscpu"], encoding="utf-8", timeout=10.0)
+    family = extract_value(r"^\s*CPU family:\s*(.*)$", lscpu)
+    return int(family)
+
+
+CTX = pyudev.Context()
+
+
+def to_udev(path: Union[str, pyudev.Device]) -> pyudev.Device:
+    if isinstance(path, pyudev.Device):
+        return path
+    sys_path = (
+        path if path.startswith("/sys") else os.path.join("/sys", path.lstrip("/"))
+    )
+    try:
+        return pyudev.Devices.from_sys_path(CTX, sys_path)
+    except pyudev.DeviceNotFoundAtPathError:
+        dev_path = (
+            path if path.startswith("/dev") else os.path.join("/dev", path.lstrip("/"))
+        )
+        return pyudev.Devices.from_device_file(CTX, dev_path)
+
+
+class PCIeAddress(NamedTuple):
+    domain: int
+    bus: int
+    device: int
+    function: int
+
+    def __str__(self):
+        return f"{self.domain:04x}:{self.bus:02x}:{self.device:02x}.{self.function:01x}"
+
+    @staticmethod
+    def from_str(addr: str) -> "PCIeAddress":
+        try:
+            domain, bus, device_function = addr.split(":")
+            device, function = device_function.split(".")
+            return PCIeAddress(
+                domain=int(domain, base=16),
+                bus=int(bus, base=16),
+                device=int(device, base=16),
+                function=int(function, base=16),
+            )
+        except Exception as e:
+            raise ValueError(f"Invalid PCIe address '{addr}': {e}")
+
+    @classmethod
+    def from_udev(cls, device: pyudev.Device) -> "PCIeAddress":
+        return cls.from_str(device.sys_name)
+
+
+class PCIeSlotBase:
+    FALLBACK_SLOT_PCIEPORT_ADDRESSES: ClassVar[
+        Dict[Tuple[str, int], Dict[Tuple[Literal["pcie", "mcio", "m2"], int], str]]
+    ] = {
+        **{
+            (mobo, 25): {  # 25 = EPYC 9004 cpu family
+                ("pcie", 0): "0000:40:01.1",
+                ("pcie", 2): "0000:00:01.1",
+                ("pcie", 4): "0000:c0:01.1",
+                ("pcie", 6): "0000:80:01.1",
+            }
+            for mobo in ("GENOAD8X-2T/BCM", "TURIND8X-2T/500W")
+        },
+        **{
+            (mobo, 26): {  # 26 = EPYC 9005 cpu family
+                ("pcie", 0): "0000:20:01.1",
+                ("pcie", 1): "0000:40:01.1",
+                ("pcie", 2): "0000:00:01.1",
+                ("pcie", 3): "0000:80:01.1",
+                ("pcie", 4): "0000:e0:01.1",
+                ("pcie", 5): "0000:a0:01.1",
+                ("pcie", 6): "0000:c0:01.1",
+                ("pcie", 7): "0000:60:01.1",
+            }
+            for mobo in ("GENOAD8X-2T/BCM", "TURIND8X-2T/500W")
+        },
+        ("ME03-CE0-000", 25): {  # 25 = EPYC 9004 cpu family
+            ("mcio", 0): "0000:40:03.1",
+            ("mcio", 1): "0000:40:03.2",
+        },
+    }
+
+    @staticmethod
+    @cache
+    def _slot_name_addr_map() -> Dict[
+        Literal["pcie", "mcio", "m2", "literal"], Dict[int, str]
+    ]:
+        slot_info_blocks = (
+            subprocess.check_output(
+                r"PATH=/usr/bin:/usr/sbin:$PATH dmidecode -t slot -q",
+                shell=True,
+                executable="/bin/bash",
+                encoding="utf-8",
+            )
+            .strip()
+            .split("System Slot Information")
+        )
+        pcie_slot_addrs: Dict[int, str] = {}
+        mcio_addrs: Dict[int, str] = {}
+        m2_addrs: Dict[int, str] = {}
+        literal_slot_addrs: Dict[str, str] = {}
+        for block in slot_info_blocks:
+            designation = extract_value(r"Designation: (.*)$", block)
+            if designation is None:
+                continue
+            addr = extract_value(r"Bus Address: (.*)$", block)
+            if addr is None:
+                continue
+            literal_slot_addrs[designation] = addr
+            for d in designation.split("/"):
+                pcie_num = extract_value(r"PCIE_?(\d+)$", d, type=int)
+                if pcie_num is not None:
+                    pcie_slot_addrs[pcie_num] = addr
+                    continue
+                mcio_num = extract_value(r"MCIO_?(\d+)$", d, type=int)
+                if mcio_num is not None:
+                    mcio_addrs[mcio_num] = addr
+                    continue
+                m2_num = extract_value(r"M2_(\d+)$", d, type=int)
+                if m2_num is not None:
+                    m2_addrs[m2_num] = addr
+                    continue
+        if not any((pcie_slot_addrs, mcio_addrs, m2_addrs)):
+            logger.warning("No slots found in DMI tables!")
+        return {
+            "pcie": pcie_slot_addrs,
+            "mcio": mcio_addrs,
+            "m2": m2_addrs,
+            "literal": literal_slot_addrs,
+        }
+
+    def __init__(
+        self,
+        mobo: str,
+        slot_type: Literal["pcie", "mcio", "m2", "literal"],
+        slot_num: Union[int, str],
+        bifurcation_offset: int = 0,
+    ):
+        self.mobo = mobo
+        self.name = f"{slot_type.upper()}_{slot_num}.{bifurcation_offset}"
+        self.slot_type = slot_type
+        self.slot_num = slot_num
+        self.bifurcation_offset = int(bifurcation_offset)
+        self.logger = logging.LoggerAdapter(
+            logger.logger.getChild(f"{self.__class__.__name__}({self.name})"),
+            logger_ctx,
+        )
+
+    def __str__(self):
+        return f"{self.__class__.__name__}({self.name}, {self.address}, offset={self.bifurcation_offset})"
+
+    @cached_property
+    def address(self) -> Optional[str]:
+        address = self._slot_name_addr_map()[self.slot_type].get(self.slot_num)
+        if address is None:
+            self.logger.warning("no address found for slot")
+        return address
+
+    @cached_property
+    def pcieport(self) -> pyudev.Device:
+        if self.address is not None:
+            # raise ValueError(f"{self}: no address found")
+            device = pyudev.Devices.from_sys_path(
+                CTX, f"/sys/bus/pci/devices/{self.address}"
+            )
+            if device.driver == "pcieport":
+                self.logger.debug("slot is pcieport")
+                return device
+            try:
+                pcieport = next(
+                    ancestor
+                    for ancestor in device.ancestors
+                    if ancestor.driver == "pcieport"
+                )
+                self.logger.debug(f"slot pcieport is {pcieport}")
+                return pcieport
+            except StopIteration:
+                self.logger.warning("slot has no pcieport ancestors")
+        self.logger.warning(
+            f"using hardcoded fallback addresses. DMI slot address was {self.address}"
+        )
+        cpu_family = get_cpu_family()
+        self.logger.info(f"CPU family: {cpu_family}")
+        fallback_addrs = self.FALLBACK_SLOT_PCIEPORT_ADDRESSES.get(
+            (self.mobo, cpu_family)
+        )
+        if fallback_addrs is None:
+            raise RuntimeError(
+                f"{self.mobo} with CPU family {cpu_family} has no fallback pcieport addresses!"
+            )
+        addr = fallback_addrs.get((self.slot_type, self.slot_num))
+        if addr is None:
+            raise RuntimeError(
+                f"{self.mobo} slot {self.slot_type}{self.slot_num} has no fallback address!"
+            )
+        pcieport = pyudev.Devices.from_sys_path(CTX, f"/sys/bus/pci/devices/{addr}")
+        self.logger.debug(f"slot pcieport is {pcieport}")
+        return pcieport
+
+    def is_match(self, device: Union[str, pyudev.Device]) -> bool:
+        device = to_udev(device)
+        logger = logging.LoggerAdapter(
+            self.logger.logger.getChild(f"is_match({device})"), logger_ctx
+        )
+        if device.driver == "pcieport":
+            device_pcieport = device
+        else:
+            try:
+                device_pcieport = next(
+                    ancestor
+                    for ancestor in device.ancestors
+                    if ancestor.driver == "pcieport"
+                )
+            except StopIteration:
+                logger.warning("could not find pcieport ancestor for device")
+                return False
+        logger.debug(f"device pcieport is {device_pcieport}")
+        try:
+            slot_pcieport_addr = PCIeAddress.from_udev(self.pcieport)
+        except pyudev.DeviceNotFoundAtPathError:
+            logger.debug("slot device not found")
+            return False
+        device_pcieport_addr = PCIeAddress.from_udev(device_pcieport)
+        if slot_pcieport_addr._replace(function=0) == device_pcieport_addr._replace(
+            function=0
+        ):
+            logger.debug("pcieport addrs devices match")
+            offset = device_pcieport_addr.function - slot_pcieport_addr.function
+            if offset == self.bifurcation_offset:
+                logger.info("addr function offset matches bifurcation offset, MATCHED!")
+                return True
+            logger.info(
+                f"addr function incorrect offset: is {offset} wants {self.bifurcation_offset}"
+            )
+        logger.info("no match")
+        return False
+
+    @classmethod
+    def all_slots(cls) -> List["PCIeSlotBase"]:
+        return [
+            *[
+                PCIeSlot(
+                    num,
+                    bifurcation_offset=offset,
+                )
+                for num in cls._slot_name_addr_map()["pcie"]
+                for offset in range(4)
+            ],
+            *[
+                MCIO(
+                    num,
+                    bifurcation_offset=offset,
+                )
+                for num in cls._slot_name_addr_map()["mcio"]
+                for offset in range(2)
+            ],
+            *[M2(num) for num in cls._slot_name_addr_map()["m2"]],
+        ]
+
+
+class PCIeSlot(PCIeSlotBase):
+    def __init__(self, mobo: str, slot_number: int, bifurcation_offset: int = 0):
+        super().__init__(
+            mobo,
+            "pcie",
+            slot_number,
+            bifurcation_offset=bifurcation_offset,
+        )
+
+
+class MCIO(PCIeSlotBase):
+    def __init__(self, mobo: str, slot_number: int, bifurcation_offset: int = 0):
+        super().__init__(
+            mobo,
+            "mcio",
+            slot_number,
+            bifurcation_offset=bifurcation_offset,
+        )
+
+
+class M2(PCIeSlotBase):
+    def __init__(self, mobo: str, slot_number: int, bifurcation_offset: int = 0):
+        super().__init__(
+            mobo,
+            "m2",
+            slot_number,
+            bifurcation_offset=bifurcation_offset,
+        )
+
+
+class DummySlot(PCIeSlotBase):
+    def __init__(
+        self,
+        address: str,
+        mobo="",
+        slot_type="pcie",
+        slot_number=0,
+        bifurcation_offset: int = 0,
+        name=None,
+    ):
+        self._address = address
+        super().__init__(mobo, slot_type, slot_number, bifurcation_offset)
+        self.name = name if name is not None else f"DUMMY_{address}"
+
+    @property
+    def address(self):
+        return self._address
+
+
+class AliasManager:
     # This is a lookup table for custom alias servers. It maps the chassis size and motherboard product name to a mapping of PCIe port sys_name to the desired alias.
     # The PCIe port sys_name is the address of the pcieport device in the sysfs tree, which can be found by traversing the ancestors of a device by
     # running `udevadm info -a /dev/nvme0n1` and looking for the first ancestor with a driver of "pcieport". These addresses will be different for each motherboard model,
@@ -39,136 +411,277 @@ def get_alias_pcieport_parents(
     #   Record<
     #       MotherboardProductName,
     #       Record<
-    #           PCIePortSysName,
-    #           Alias
+    #           Alias,
+    #           PCIeSlotBase,
     #       >
     #   >
-    lut_chassissize_mobo_to_aliases = {
+    LUT_CHASSISSIZE_MOBO_TO_ALIASES: ClassVar = {
         "VM2": {
             "ME03-CE0-000": {
-                "0000:40:03.1": "1-1",
-                "0000:40:03.2": "1-2",
+                "1-1": DummySlot("0000:40:03.1"),
+                "1-2": DummySlot("0000:40:03.2"),
             },
-            "GENOAD8UD-2T/X550": {
-                "0000:40:03.3": "1-1",
-                "0000:40:03.4": "1-2",
+            **{
+                mobo: {
+                    "1-1": PCIeSlotBase(mobo, "literal", "MCIO4-2"),
+                    "1-2": PCIeSlotBase(mobo, "literal", "MCIO4-1"),
+                }
+                for mobo in ("GENOAD8UD-2T/X550", "TURIND8UD-2T/X550")
             },
         },
         "E16": {
-            "GENOAD8X-2T/BCM": {
-                "0000:80:01.1": "1-1",
-                "0000:80:01.2": "1-2",
-                "0000:80:01.3": "1-3",
-                "0000:80:01.4": "1-4",
-                "0000:80:03.1": "2-1",
-                "0000:80:03.2": "2-2",
-                "0000:80:03.3": "2-3",
-                "0000:80:03.4": "2-4",
-                "0000:c0:01.1": "3-1",
-                "0000:c0:01.2": "3-2",
-                "0000:c0:01.3": "3-3",
-                "0000:c0:01.4": "3-4",
-                "0000:c0:03.1": "4-1",
-                "0000:c0:03.2": "4-2",
-                "0000:c0:03.3": "4-3",
-                "0000:c0:03.4": "4-4"
-            },
-            "TURIND8X-2T/500W": {
-                "0000:40:01.2": "1-1",
-                "0000:40:01.1": "1-2",
-                "0000:40:01.4": "1-3",
-                "0000:40:01.3": "1-4",
-                "0000:00:01.2": "2-1",
-                "0000:00:01.4": "2-2",
-                "0000:00:01.1": "2-3",
-                "0000:00:01.3": "2-4",
-                "0000:c0:01.2": "3-1",
-                "0000:c0:01.1": "3-2",
-                "0000:c0:01.4": "3-3",
-                "0000:c0:01.3": "3-4",
-                "0000:80:01.2": "4-1",
-                "0000:80:01.1": "4-2",
-                "0000:80:01.4": "4-3",
-                "0000:80:01.3": "4-4"
+            **{
+                mobo: {
+                    "1-1": PCIeSlot(mobo, 0, bifurcation_offset=1),
+                    "1-2": PCIeSlot(mobo, 0, bifurcation_offset=0),
+                    "1-3": PCIeSlot(mobo, 0, bifurcation_offset=3),
+                    "1-4": PCIeSlot(mobo, 0, bifurcation_offset=2),
+                    "2-1": PCIeSlot(mobo, 2, bifurcation_offset=1),
+                    "2-2": PCIeSlot(mobo, 2, bifurcation_offset=0),
+                    "2-3": PCIeSlot(mobo, 2, bifurcation_offset=3),
+                    "2-4": PCIeSlot(mobo, 2, bifurcation_offset=2),
+                    "3-1": PCIeSlot(mobo, 4, bifurcation_offset=1),
+                    "3-2": PCIeSlot(mobo, 4, bifurcation_offset=0),
+                    "3-3": PCIeSlot(mobo, 4, bifurcation_offset=3),
+                    "3-4": PCIeSlot(mobo, 4, bifurcation_offset=2),
+                    "4-1": PCIeSlot(mobo, 6, bifurcation_offset=1),
+                    "4-2": PCIeSlot(mobo, 6, bifurcation_offset=0),
+                    "4-3": PCIeSlot(mobo, 6, bifurcation_offset=3),
+                    "4-4": PCIeSlot(mobo, 6, bifurcation_offset=2),
+                }
+                for mobo in ("GENOAD8X-2T/BCM", "TURIND8X-2T/500W")
             }
-        }
+        },
+        **{
+            chassis_size: {
+                "TURIND8X-2T/500W": {
+                    "N-1": PCIeSlot("TURIND8X-2T/500W", 6, bifurcation_offset=3),
+                    "N-2": PCIeSlot("TURIND8X-2T/500W", 6, bifurcation_offset=2),
+                    "N-3": PCIeSlot("TURIND8X-2T/500W", 6, bifurcation_offset=1),
+                    "N-4": PCIeSlot("TURIND8X-2T/500W", 6, bifurcation_offset=0),
+                }
+            }
+            for chassis_size in ("SR_XL60", "SR_S45", "SR_Q30", "SR_AV15")
+        },
     }
-    if chassis_size not in lut_chassissize_mobo_to_aliases:
-        set_env_var("CUSTOM_ALIAS_ERR", f"unsupported chassis size: {chassis_size}")
-        return None
-    lut = lut_chassissize_mobo_to_aliases[chassis_size]
-    if mobo not in lut:
-        set_env_var(
-            "CUSTOM_ALIAS_ERR", f"unsupported motherboard for {chassis_size}: {mobo}"
+
+    chassis_size: str
+    mobo: str
+
+    #  Record<
+    #      str (alias),
+    #      PCIeSlotBase
+    #  >
+    pcieport_alias_lut: Dict[str, PCIeSlotBase]
+
+    def __init__(self, override_chassis_size: Optional[str] = None):
+        self.chassis_size, self.mobo = get_chassis_size_and_mobo()
+        if override_chassis_size is not None:
+            self.chassis_size = override_chassis_size
+        self.pcieport_alias_lut = self._get_pcieport_alias_lut(
+            self.chassis_size, self.mobo
         )
-        return None
-    return lut[mobo]
 
+    @classmethod
+    def _get_pcieport_alias_lut(
+        cls, chassis_size: str, mobo: str
+    ) -> Dict[str, PCIeSlotBase]:
+        if chassis_size in cls.LUT_CHASSISSIZE_MOBO_TO_ALIASES:
+            # custom aliasing is applicable
+            lut_mobo_to_aliases = cls.LUT_CHASSISSIZE_MOBO_TO_ALIASES[chassis_size]
+            if mobo in lut_mobo_to_aliases:
+                return lut_mobo_to_aliases[mobo]
+            else:
+                raise NotImplementedError(
+                    f"Motherboard unsupported for aliasing {chassis_size}: {mobo}"
+                )
+        else:
+            raise NotImplementedError(
+                f"Chassis size not applicable for custom aliasing: {chassis_size}"
+            )
 
-def get_device_from_devpath(devpath: str) -> pyudev.Device:
-    """
-    Given a DEVPATH (e.g. '/devices/.../tty/ttyUSB0'),
-    return the corresponding pyudev Device.
-    """
-    sys_path = os.path.join("/sys", devpath.lstrip("/"))
-    return pyudev.Devices.from_sys_path(context, sys_path)
-
-
-def get_pcieport_parent_sys_name(device: pyudev.Device) -> Optional[str]:
-    try:
-        pcieport_parent = next(
-            d for d in device.ancestors if d.driver == "pcieport"
+    def alias(self, device: Union[str, pyudev.Device], ensure_exclusive: bool = False):
+        device = to_udev(device)
+        logger_ctx["device"] = device.sys_name
+        if "nvme" in device.sys_name:
+            # special case for NVMe:
+            # try stripping down to nvme subsystem device
+            device = pyudev.Devices.from_name(
+                CTX,
+                "nvme",
+                extract_value(r"(nvme\d+)", device.sys_name),
+            )
+        generator = (
+            alias_name
+            for alias_name, slot in self.pcieport_alias_lut.items()
+            if slot.is_match(device)
         )
-        return pcieport_parent.sys_name
-    except StopIteration:
-        # no pcieport parent found
-        return None
+        if ensure_exclusive:
+            all_matches = [*generator]
+            if not all_matches:
+                raise RuntimeError("No match!")
+            if len(all_matches) > 1:
+                raise RuntimeError(
+                    f"Matched more than once! {[str(match) for match in all_matches].join(', ')}"
+                )
+            return all_matches[0]
+        else:
+            try:
+                return next(generator)
+            except StopIteration:
+                raise RuntimeError("No match!")
+
+    def list_aliases(self):
+        return self.pcieport_alias_lut.keys()
+
+    def dump_luts(self) -> dict:
+        return {
+            "chassis_size": self.chassis_size,
+            "motherboard": self.mobo,
+            "matched_lut": {k: str(v) for k, v in self.pcieport_alias_lut.items()},
+            "all_luts": {
+                k1: {
+                    k2: {k3: str(v3) for k3, v3 in v2.items()} for k2, v2 in v1.items()
+                }
+                for k1, v1 in self.LUT_CHASSISSIZE_MOBO_TO_ALIASES.items()
+            },
+        }
 
 
 def main():
-    result = get_chassis_size_and_mobo()
-    if result is None:
-        return
-    chassis_size, mobo = result
-    alias_parents = get_alias_pcieport_parents(chassis_size, mobo)
-    if len(sys.argv) > 1 and sys.argv[1] == "--list-aliases":
-        if alias_parents is None:
-            sys.exit(1)
-        print(" ".join(alias_parents.values()))
-        return
-    if alias_parents is None:
-        # not a custom alias server
-        return
+    parser = ArgumentParser()
+    alt_command = parser.add_mutually_exclusive_group(required=True)
+    alt_command.add_argument("device", nargs="?", type=str, metavar="DEVICE")
+    alt_command.add_argument(
+        "--list-aliases",
+        action="store_true",
+        default=False,
+        help="Print all custom alias labels and exit",
+    )
+    alt_command.add_argument(
+        "--dump-lut",
+        action="store_true",
+        default=False,
+        help="Print dump of lookup tables",
+    )
+    parser.add_argument(
+        "--test-pcie",
+        type=lambda x: PCIeSlot(*(int(y) for y in x.split("."))),
+        action="append",
+        default=[],
+        metavar="SLOT_NUMBER[.BIFURCATION_OFFSET]",
+        help="Check if DEVICE matches given PCIe slot number",
+    )
+    parser.add_argument(
+        "--test-mcio",
+        type=lambda x: MCIO(*(int(y) for y in x.split("."))),
+        action="append",
+        default=[],
+        metavar="SLOT_NUMBER[.BIFURCATION_OFFSET]",
+        help="Check if DEVICE matches given PCIe slot number",
+    )
+    parser.add_argument(
+        "--test-m2",
+        type=lambda x: M2(*(int(y) for y in x.split("."))),
+        action="append",
+        default=[],
+        metavar="SLOT_NUMBER[.BIFURCATION_OFFSET]",
+        help="Check if DEVICE matches given PCIe slot number",
+    )
+    parser.add_argument(
+        "--test-all", action="store_true", help="Test all discovered slots"
+    )
+    parser.add_argument("-v", action="count", default=0, help="increase log verbosity")
 
-    if len(sys.argv) > 1:
-        devpath = sys.argv[1]
+    parser.add_argument("--log", type=str, help="Log to log file")
+
+    parser.add_argument(
+        "--chassis-size",
+        type=str,
+        choices=AliasManager.LUT_CHASSISSIZE_MOBO_TO_ALIASES.keys(),
+        help="Override chassis size",
+    )
+
+    args = parser.parse_args()
+    console_formatter = logging.Formatter(
+        "%(device)s [%(levelname)s] %(name)s: %(message)s"
+    )
+    console_handler = logging.StreamHandler()
+    console_handler.setFormatter(console_formatter)
+    if args.v == 0:
+        console_handler.setLevel(logging.WARNING)
+    elif args.v == 1:
+        console_handler.setLevel(logging.INFO)
     else:
-        devpath = os.environ.get("DEVPATH")
+        console_handler.setLevel(logging.DEBUG)
+    logger.logger.addHandler(console_handler)
 
-    if not devpath:
-        set_env_var("CUSTOM_ALIAS_ERR", "device path not provided!")
-        return
-    
-    device = get_device_from_devpath(devpath)
-    pcieport_parent_sys_name = get_pcieport_parent_sys_name(device)
-    if pcieport_parent_sys_name is None:
-        # special case for NVMe:
-        # try stripping down to nvme subsystem device
-        nvme_block_name: str = device.sys_name
-        m = re.match(r"(nvme\d+)n\d+", nvme_block_name)
-        if m:
-            nvme_device = pyudev.Devices.from_name(context, "nvme", m.group(1))
-            pcieport_parent_sys_name = get_pcieport_parent_sys_name(nvme_device)
+    if args.log:
+        log_formatter = logging.Formatter(
+            "%(asctime)s %(device)s [%(levelname)s] %(name)s: %(message)s"
+        )
+        from logging.handlers import WatchedFileHandler
 
-    if pcieport_parent_sys_name not in alias_parents:
-        # not mapped
-        return
+        os.makedirs(os.path.dirname(args.log), exist_ok=True)
 
-    alias = alias_parents[pcieport_parent_sys_name]
+        log_handler = WatchedFileHandler(
+            args.log,
+            mode="a",
+            encoding="utf-8",
+        )
+        log_handler.setFormatter(log_formatter)
+        log_handler.setLevel(logging.DEBUG)
+        logger.logger.addHandler(log_handler)
 
-    set_env_var("ID_VDEV", alias)
-    set_env_var("ID_VDEV_PATH", os.path.join("disk/by-vdev", alias))
-    set_env_var("ID_VDEV_ALT_PATH", alias)
+    if args.device is not None:
+        logger_ctx["device"] = args.device
+        if args.test_all:
+            matching_slots = []
+            for slot in PCIeSlotBase.all_slots():
+                print(f"Testing {slot} ============================")
+                result = slot.is_match(args.device)
+                if result:
+                    matching_slots.append(slot)
+                print(f"{slot}: match result: {result}")
+                print()
+            print("Device matched by:", *matching_slots)
+            return
+        elif args.test_pcie:
+            for slot in args.test_pcie:
+                slot: PCIeSlot
+                print(f"{slot}: match result: {slot.is_match(args.device)}")
+            return
+
+    try:
+        mgr = AliasManager(override_chassis_size=args.chassis_size)
+
+        if args.list_aliases:
+            print(" ".join(mgr.list_aliases()))
+            return
+
+        if args.dump_lut:
+            print(
+                json.dumps(
+                    {
+                        "PCIeAddressFinder": PCIeSlotBase._slot_name_addr_map(),
+                        "AliasManager": mgr.dump_luts(),
+                    },
+                    indent=2,
+                )
+            )
+            return
+
+        if args.device is not None:
+            alias = mgr.alias(args.device)
+        else:
+            alias = mgr.alias_from_environment()
+        logger.info(f"alias = {alias}")
+        set_env_var("ID_VDEV", alias)
+        set_env_var("ID_VDEV_PATH", os.path.join("disk/by-vdev", alias))
+        set_env_var("ID_VDEV_ALT_PATH", alias)
+    except BaseException as e:
+        logger.exception("Failed to get alias")
+        set_env_var("CUSTOM_ALIAS_ERR", f"{e.__class__.__name__}: {e}")
 
 
 if __name__ == "__main__":
